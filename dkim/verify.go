@@ -2,11 +2,9 @@ package dkim
 
 import (
 	"bufio"
-	"crypto"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
 	"regexp"
 	"strconv"
@@ -25,8 +23,8 @@ func (err permFailError) Error() string {
 // failure. A permanent failure is for instance a missing required field or a
 // malformed header.
 func IsPermFail(err error) bool {
-	_, ok := err.(permFailError)
-	return ok
+	var permFail permFailError
+	return errors.As(err, &permFail)
 }
 
 type tempFailError string
@@ -38,8 +36,8 @@ func (err tempFailError) Error() string {
 // IsTempFail returns true if the error returned by Verify is a temporary
 // failure.
 func IsTempFail(err error) bool {
-	_, ok := err.(tempFailError)
-	return ok
+	var tempFail tempFailError
+	return errors.As(err, &tempFail)
 }
 
 type failError string
@@ -237,7 +235,7 @@ func verify(h Header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 		verif.Identifier = "@" + verif.Domain
 	}
 
-	headerKeys := parseTagList(params["h"])
+	headerKeys := ParseTagList(params["h"])
 	ok := false
 	for _, k := range headerKeys {
 		if strings.EqualFold(k, "from") {
@@ -270,75 +268,11 @@ func verify(h Header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 
 	// Query public key
 	// TODO: compute hash in parallel
-	methods := []string{string(QueryMethodDNSTXT)}
-	if methodsStr, ok := params["q"]; ok {
-		methods = parseTagList(methodsStr)
-	}
-	var res *queryResult
-	for _, method := range methods {
-		if query, ok := queryMethods[QueryMethod(method)]; ok {
-			if options != nil {
-				res, err = query(verif.Domain, stripWhitespace(params["s"]), options.LookupTXT)
-			} else {
-				res, err = query(verif.Domain, stripWhitespace(params["s"]), nil)
-			}
-			break
-		}
-	}
+	key, err := QuerySignatureKey(params, options)
 	if err != nil {
 		return verif, err
-	} else if res == nil {
-		return verif, permFailError("unsupported public key query method")
 	}
-
-	// Parse algos
-	keyAlgo, hashAlgo, ok := strings.Cut(stripWhitespace(params["a"]), "-")
-	if !ok {
-		return verif, permFailError("malformed algorithm name")
-	}
-
-	// Check hash algo
-	if res.HashAlgos != nil {
-		ok := false
-		for _, algo := range res.HashAlgos {
-			if algo == hashAlgo {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return verif, permFailError("inappropriate hash algorithm")
-		}
-	}
-	var hash crypto.Hash
-	switch hashAlgo {
-	case "sha1":
-		// RFC 8301 section 3.1: rsa-sha1 MUST NOT be used for signing or
-		// verifying.
-		return verif, permFailError(fmt.Sprintf("hash algorithm too weak: %v", hashAlgo))
-	case "sha256":
-		hash = crypto.SHA256
-	default:
-		return verif, permFailError("unsupported hash algorithm")
-	}
-
-	// Check key algo
-	if res.KeyAlgo != keyAlgo {
-		return verif, permFailError("inappropriate key algorithm")
-	}
-
-	if res.Services != nil {
-		ok := false
-		for _, s := range res.Services {
-			if s == "email" {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return verif, permFailError("inappropriate service")
-		}
-	}
+	hash := key.Hash()
 
 	headerCan, bodyCan := parseCanonicalization(params["c"])
 	if _, ok := Canonicalizers[headerCan]; !ok {
@@ -404,14 +338,16 @@ func verify(h Header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 	hashed := hasher.Sum(nil)
 
 	// Check signature
-	if err := res.Verifier.Verify(hash, hashed, sig); err != nil {
-		return verif, failError("signature did not verify: " + err.Error())
+	if err := key.Verify(hashed, sig); err != nil {
+		return verif, err
 	}
 
 	return verif, nil
 }
 
-func parseTagList(s string) []string {
+// ParseTagList parses a colon-separated tag value, such as the h= tag of a
+// signature. Whitespace around the elements is ignored.
+func ParseTagList(s string) []string {
 	tags := strings.Split(s, ":")
 	for i, t := range tags {
 		tags[i] = stripWhitespace(t)
