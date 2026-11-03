@@ -29,7 +29,7 @@ func createSeal(chain *arcChain, current *arcSet, timestamp time.Time, options *
 		"b":  "",
 	}
 
-	unsigned := dkim.FormatHeaderParamsWithFirst(arcSealHeader, params, "i")
+	unsigned := formatSignatureHeader(arcSealHeader, params)
 	current.as = unsigned
 
 	sets := []*arcSet{current}
@@ -50,7 +50,7 @@ func createSeal(chain *arcChain, current *arcSet, timestamp time.Time, options *
 		return "", err
 	}
 	params["b"] = base64.StdEncoding.EncodeToString(signature)
-	return dkim.FormatHeaderParamsWithFirst(arcSealHeader, params, "i"), nil
+	return formatSignatureHeader(arcSealHeader, params), nil
 }
 
 func hashARCSeal(hasher io.Writer, sets []*arcSet, current *arcSet) error {

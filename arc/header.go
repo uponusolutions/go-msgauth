@@ -26,6 +26,14 @@ func parseInstance(value string) (int, error) {
 // can run draft test vectors, which don't place the instance tag first.
 var splitInstanceTag = splitLeadingInstanceTag
 
+// formatSignatureHeader formats an AMS or AS header field with the instance
+// tag first, as required by RFC 8617, Sections 4.1.2 and 4.1.3. It is a
+// variable so that tests can reproduce draft test vectors, which sort all tags
+// by name.
+var formatSignatureHeader = func(name string, params map[string]string) string {
+	return dkim.FormatHeaderParamsWithFirst(name, params, "i")
+}
+
 // splitLeadingInstanceTag splits the value of an ARC header field into its
 // instance value and the remainder, as defined by the ABNF of RFC 8617,
 // Sections 3.9 and 4.1:

@@ -5,7 +5,12 @@ import (
 	"bytes"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"maps"
+	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,37 +18,294 @@ import (
 	"github.com/emersion/go-msgauth/dkim"
 )
 
-// These tests are adapted from ValiMail's ARC signing test suite:
+// The signing vectors in testdata/valimail are converted from ValiMail's ARC
+// signing test suite:
 // https://github.com/ValiMail/arc_test_suite/blob/f137dcb9d6d5baeef1310024ce9ccca94a9a92c8/tests/arc-draft-sign-tests.yml
-// Copyright 2017 ValiMail Inc.; source licensed under the MIT License:
-// https://github.com/ValiMail/arc_test_suite/blob/f137dcb9d6d5baeef1310024ce9ccca94a9a92c8/LICENSE.txt
+// Copyright 2017 ValiMail Inc.; source licensed under the MIT License, see
+// testdata/valimail/LICENSE.txt.
 //
-// The source vectors target ARC draft 12/16 and prescribe an alphabetic tag
-// order for deterministic output. The tests below retain their behavioral
-// assertions while allowing this package to emit RFC 8617 header syntax, in
-// which the instance tag precedes the remaining AMS and AS tags.
+// The YAML documents were converted to JSON without changing their content,
+// so that the tests don't need a YAML parser. The "tests" mappings became
+// lists, with the mapping key stored as "name".
 
-// AI assistance disclosure: OpenAI Codex (GPT-5) assisted in translating the
-// cited ValiMail YAML vectors into idiomatic Go test cases. I reviewed the
-// adaptations against the original vectors, verified them against this
-// implementation, and retain full responsibility for their correctness and
-// inclusion in this project.
+// AI assistance disclosure: Claude Code (Claude Opus 5.5) converted the cited
+// ValiMail YAML vectors to JSON and wrote this test harness.
 
-const valimailPrivateKeyPEM = `-----BEGIN RSA PRIVATE KEY-----
-MIICXQIBAAKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQi
-Y/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqM
-KrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB
-AoGAH0cxOhFZDgzXWhDhnAJDw5s4roOXN4OhjiXa8W7Y3rhX3FJqmJSPuC8N9vQm
-6SVbaLAE4SG5mLMueHlh4KXffEpuLEiNp9Ss3O4YfLiQpbRqE7Tm5SxKjvvQoZZe
-zHorimOaChRL2it47iuWxzxSiRMv4c+j70GiWdxXnxe4UoECQQDzJB/0U58W7RZy
-6enGVj2kWF732CoWFZWzi1FicudrBFoy63QwcowpoCazKtvZGMNlPWnC7x/6o8Gc
-uSe0ga2xAkEA8C7PipPm1/1fTRQvj1o/dDmZp243044ZNyxjg+/OPN0oWCbXIGxy
-WvmZbXriOWoSALJTjExEgraHEgnXssuk7QJBALl5ICsYMu6hMxO73gnfNayNgPxd
-WFV6Z7ULnKyV7HSVYF0hgYOHjeYe9gaMtiJYoo0zGN+L3AAtNP9huqkWlzECQE1a
-licIeVlo1e+qJ6Mgqr0Q7Aa7falZ448ccbSFYEPD6oFxiOl9Y9se9iYHZKKfIcst
-o7DUw1/hz2Ck4N5JrgUCQQCyKveNvjzkkd8HjYs0SwM0fPjK16//5qDZ2UiDGnOe
-uEzxBDAr518Z8VFbR41in3W4Y3yCDgQlLlcETrS+zYcL
------END RSA PRIVATE KEY-----`
+const valimailSignTestsPath = "testdata/valimail/arc-draft-sign-tests.json"
+
+type valimailSignSuite struct {
+	Description string            `json:"description"`
+	Domain      string            `json:"domain"`
+	Selector    string            `json:"sel"`
+	PrivateKey  string            `json:"privatekey"`
+	TXTRecords  map[string]string `json:"txt-records"`
+	Tests       []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Message     string `json:"message"`
+		Timestamp   int64  `json:"t"`
+		SigHeaders  string `json:"sig-headers"`
+		AuthservID  string `json:"srv-id"`
+		AS          string `json:"AS"`
+		AMS         string `json:"AMS"`
+		AAR         string `json:"AAR"`
+	} `json:"tests"`
+}
+
+func loadValiMailSignSuites(t *testing.T) []valimailSignSuite {
+	t.Helper()
+	b, err := os.ReadFile(valimailSignTestsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suites []valimailSignSuite
+	if err := json.Unmarshal(b, &suites); err != nil {
+		t.Fatal(err)
+	}
+	return suites
+}
+
+func parsePrivateKey(t *testing.T, s string) *rsa.PrivateKey {
+	t.Helper()
+	block, _ := pem.Decode([]byte(s))
+	if block == nil {
+		t.Fatal("failed to decode ValiMail test key")
+	}
+	key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+	if err != nil {
+		t.Fatalf("failed to parse ValiMail test key: %v", err)
+	}
+	return key
+}
+
+// testPrivateKey returns the RSA key shared by all ValiMail suites.
+func testPrivateKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	return parsePrivateKey(t, loadValiMailSignSuites(t)[0].PrivateKey)
+}
+
+// formatDraftSignatureHeader replaces formatSignatureHeader for the draft
+// vectors, which sort all AMS and AS tags by name, including b=.
+func formatDraftSignatureHeader(name string, params map[string]string) string {
+	keys := slices.Sorted(maps.Keys(params))
+	tags := make([]string, len(keys))
+	for i, k := range keys {
+		tags[i] = k + "=" + params[k]
+	}
+	return name + ": " + strings.Join(tags, ";\r\n\t") + "\r\n"
+}
+
+// parseTags parses a tag-list regardless of the position of the instance tag,
+// removing all whitespace from the values.
+func parseTags(t *testing.T, value string) map[string]string {
+	t.Helper()
+	params, err := dkim.ParseHeaderParams(value)
+	if err != nil {
+		t.Fatalf("failed to parse tag-list %q: %v", value, err)
+	}
+	for k, v := range params {
+		params[k] = compactTagValue(v)
+	}
+	return params
+}
+
+func assertTags(t *testing.T, field, gotValue, wantValue string, ignore ...string) {
+	t.Helper()
+	got, want := parseTags(t, gotValue), parseTags(t, wantValue)
+	for _, k := range ignore {
+		delete(got, k)
+		delete(want, k)
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("%s tags differ\ngot:  %v\nwant: %v", field, got, want)
+	}
+}
+
+func assertAAR(t *testing.T, got, want string) {
+	t.Helper()
+	gotInstance, gotID, gotResults, err := parseAAR(got)
+	if err != nil {
+		t.Fatalf("failed to parse generated AAR %q: %v", got, err)
+	}
+	wantInstance, wantID, wantResults, err := parseAAR(want)
+	if err != nil {
+		t.Fatalf("failed to parse expected AAR %q: %v", want, err)
+	}
+	if gotInstance != wantInstance || gotID != wantID || !reflect.DeepEqual(gotResults, wantResults) {
+		t.Errorf("AAR differs\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+// verifyLatestSet checks the signatures of the latest ARC set of message,
+// including an AS with cv=fail, which only covers its own set and is therefore
+// never validated by VerifyWithOptions.
+func verifyLatestSet(t *testing.T, message string, records map[string]string) {
+	t.Helper()
+	br := bufio.NewReader(strings.NewReader(message))
+	h, err := dkim.ReadHeader(br)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := collectSets(h)
+	if err != nil {
+		t.Fatalf("collectSets() failed: %v", err)
+	}
+	latest := chain.getLatestSet()
+
+	v := &validator{h: h, keys: make(map[string]*keyQuery)}
+	v.dkimOptions.LookupTXT = lookupTXTFromMap(records)
+
+	sig, err := parseAMS(latest.ams, latest.amsParams)
+	if err != nil {
+		t.Fatalf("parseAMS() failed: %v", err)
+	}
+	if err := v.hashBody(br, []*amsSignature{sig}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.verifyAMS(latest, sig); err != nil {
+		t.Errorf("AMS of instance %d doesn't verify: %v", latest.instance, err)
+	}
+
+	sets := chain.sets
+	if latest.asParams["cv"] == string(ChainValidationFail) {
+		sets = []*arcSet{latest}
+	}
+	signature, err := parseAS(latest.as, latest.asParams)
+	if err != nil {
+		t.Fatalf("parseAS() failed: %v", err)
+	}
+	key, err := v.querySignatureKey(latest.asParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasher := key.Hash().New()
+	if err := hashARCSeal(hasher, sets, latest); err != nil {
+		t.Fatal(err)
+	}
+	if err := key.Verify(hasher.Sum(nil), signature); err != nil {
+		t.Errorf("AS of instance %d doesn't verify: %v", latest.instance, err)
+	}
+}
+
+func TestSealValiMail(t *testing.T) {
+	suites := loadValiMailSignSuites(t)
+
+	// The vectors sort all tags by name, which violates the ABNF of RFC 8617,
+	// so the generated AMS and AS can't match them byte for byte, and
+	// existing chains in the input are malformed. The vectors are therefore
+	// also sealed with the draft tag order, which reproduces the expected AMS
+	// signatures exactly.
+	modes := []struct {
+		name   string
+		split  func(string) (int, string, error)
+		format func(string, map[string]string) string
+		draft  bool
+	}{
+		{"rfc8617", splitLeadingInstanceTag, formatSignatureHeader, false},
+		{"draft", splitAnyInstanceTag, formatDraftSignatureHeader, true},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			previousSplit, previousFormat, previousNow := splitInstanceTag, formatSignatureHeader, now
+			splitInstanceTag, formatSignatureHeader = mode.split, mode.format
+			defer func() {
+				splitInstanceTag, formatSignatureHeader, now = previousSplit, previousFormat, previousNow
+			}()
+
+			for _, suite := range suites {
+				t.Run(suite.Description, func(t *testing.T) {
+					key := parsePrivateKey(t, suite.PrivateKey)
+					for _, test := range suite.Tests {
+						t.Run(test.Name, func(t *testing.T) {
+							message := strings.ReplaceAll(test.Message, "\n", "\r\n")
+
+							// Sealing doesn't validate the chain, so the
+							// result of the verifier is passed explicitly, as
+							// a real ARC intermediary would do.
+							verif, err := VerifyWithOptions(strings.NewReader(message), &VerifyOptions{
+								LookupTXT: lookupTXTFromMap(suite.TXTRecords),
+							})
+							if err != nil {
+								t.Fatalf("VerifyWithOptions() failed: %v", err)
+							}
+
+							now = func() time.Time { return time.Unix(test.Timestamp, 0) }
+							var output bytes.Buffer
+							err = Seal(&output, strings.NewReader(message), &SealOptions{
+								Domain:                    suite.Domain,
+								Selector:                  suite.Selector,
+								Signer:                    key,
+								AuthservID:                test.AuthservID,
+								AMSHeaderCanonicalization: dkim.CanonicalizationRelaxed,
+								AMSBodyCanonicalization:   dkim.CanonicalizationRelaxed,
+								AMSHeaderKeys:             strings.Split(test.SigHeaders, ":"),
+								ChainValidationStatus:     verif.ChainValidation,
+							})
+
+							if strings.TrimSpace(test.AS) == "" {
+								// No set must be added to a failed chain.
+								if err == nil {
+									t.Fatalf("%s: Seal() succeeded, want error", test.Description)
+								}
+								return
+							}
+							if !mode.draft && hasDraftTagOrder(message) {
+								// A chain with the draft tag order is malformed
+								// and can't be extended.
+								if err == nil || !strings.Contains(err.Error(), "malformed") {
+									t.Fatalf("Seal() error = %v, want malformed chain", err)
+								}
+								return
+							}
+							if err != nil {
+								t.Fatalf("%s: Seal() failed: %v", test.Description, err)
+							}
+
+							h, err := dkim.ReadHeader(bufio.NewReader(bytes.NewReader(output.Bytes())))
+							if err != nil {
+								t.Fatal(err)
+							}
+							chain, err := collectSets(h)
+							if err != nil {
+								t.Fatalf("collectSets() failed: %v", err)
+							}
+							set := chain.getLatestSet()
+
+							_, amsValue := dkim.ParseHeaderField(set.ams)
+							_, asValue := dkim.ParseHeaderField(set.as)
+							if mode.draft {
+								// The AMS doesn't cover the AAR, so it is
+								// reproduced exactly.
+								assertTags(t, "AMS", amsValue, test.AMS)
+							} else {
+								assertTags(t, "AMS", amsValue, test.AMS, "b")
+							}
+							// The AS covers the AAR, which omits the comments
+							// of the vectors, since authres.Format doesn't
+							// keep them. Its signature is verified below.
+							assertTags(t, "AS", asValue, test.AS, "b")
+							_, aarValue := dkim.ParseHeaderField(set.aar)
+							assertAAR(t, aarValue, test.AAR)
+
+							verifyLatestSet(t, output.String(), suite.TXTRecords)
+							if verif.ChainValidation != ChainValidationFail {
+								result, err := VerifyWithOptions(bytes.NewReader(output.Bytes()), &VerifyOptions{
+									LookupTXT: lookupTXTFromMap(suite.TXTRecords),
+								})
+								if err != nil {
+									t.Fatalf("VerifyWithOptions() failed: %v", err)
+								}
+								if result.ChainValidation != ChainValidationPass {
+									t.Errorf("sealed message: cv = %q, want %q (err: %v)", result.ChainValidation, ChainValidationPass, result.Err)
+								}
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
 
 const baseMessage = "Authentication-Results: lists.example.org; arc=none;\r\n" +
 	" spf=pass smtp.mfrom=jqd@d1.example;\r\n" +
@@ -61,19 +323,6 @@ const baseMessage = "Authentication-Results: lists.example.org; arc=none;\r\n" +
 	"Hey gang,\r\n" +
 	"This is a test message.\r\n" +
 	"--J.\r\n"
-
-func testPrivateKey(t *testing.T) *rsa.PrivateKey {
-	t.Helper()
-	block, _ := pem.Decode([]byte(valimailPrivateKeyPEM))
-	if block == nil {
-		t.Fatal("failed to decode ValiMail test key")
-	}
-	key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
-	if err != nil {
-		t.Fatalf("failed to parse ValiMail test key: %v", err)
-	}
-	return key
-}
 
 func sealMessage(t *testing.T, message string, key *rsa.PrivateKey, cv ChainValidation, timestamp int64) (string, *arcSet, error) {
 	t.Helper()
@@ -132,225 +381,6 @@ func corruptLatestSeal(message string) string {
 		corrupted[position] = 'A'
 	}
 	return string(corrupted)
-}
-
-func TestCanonicalization(t *testing.T) {
-	key := testPrivateKey(t)
-	_, baseline, err := sealMessage(t, baseMessage, key, "", 12345)
-	if err != nil {
-		t.Fatalf("baseline Seal() failed: %v", err)
-	}
-
-	const wantBodyHash = "KWSe46TZKCcDbH4klJPo+tjk5LWJnVRlP5pvjXFZYLQ="
-	if got := compactTagValue(baseline.amsParams["bh"]); got != wantBodyHash {
-		t.Fatalf("baseline body hash = %q, want ValiMail vector %q", got, wantBodyHash)
-	}
-
-	tests := map[string]string{
-		// message body eol whitespace ignored
-		"message_body_eol_wsp": strings.Replace(
-			baseMessage,
-			"Hey gang,\r\n",
-			"Hey gang,  \r\n",
-			1,
-		),
-		// message body inline whitespace reduced
-		"message_body_inl_wsp": strings.Replace(
-			strings.Replace(baseMessage, "Hey gang,", "Hey   gang,", 1),
-			"a test message.",
-			"a   test message.",
-			1,
-		),
-		// message body ignore trailing empty lines
-		"message_body_end_lines": baseMessage + "\r\n\r\n",
-		// message body add crlf to end if na
-		"message_body_trail_crlf": strings.TrimSuffix(
-			baseMessage,
-			"\r\n",
-		),
-		// header field names case insensitive
-		"headers_field_name_case": strings.NewReplacer(
-			"From:", "FROM:",
-			"To:", "to:",
-		).Replace(baseMessage),
-		// header
-		"headers_field_unfold": strings.Replace(
-			baseMessage,
-			"From: John Q Doe <jqd@d1.example.org>",
-			"From: John Q Doe\r\n <jqd@d1.example.org>",
-			1,
-		),
-		// headers ignore eol whitespace
-		"headers_eol_wsp": strings.Replace(
-			baseMessage,
-			"MIME-Version: 1.0\r\n",
-			"MIME-Version: 1.0   \r\n",
-			1,
-		),
-		// header reduce inline whitespace
-		"headers_inl_wsp": strings.Replace(
-			baseMessage,
-			"Date: Thu, 14 Jan 2015 15:00:01 -0800",
-			"Date: Thu, 14 Jan   2015   15:00:01 -0800",
-			1,
-		),
-		// headers whitespace surrounding colon ignored
-		"headers_col_wsp": strings.Replace(
-			baseMessage,
-			"From: John Q Doe",
-			"From:   John Q Doe",
-			1,
-		),
-	}
-
-	wantAMS := compactTagValue(baseline.amsParams["b"])
-	wantAS := compactTagValue(baseline.asParams["b"])
-	for name, message := range tests {
-		t.Run(name, func(t *testing.T) {
-			_, set, err := sealMessage(t, message, key, "", 12345)
-			if err != nil {
-				t.Fatalf("Seal() failed: %v", err)
-			}
-			if got := compactTagValue(set.amsParams["bh"]); got != wantBodyHash {
-				t.Errorf("body hash = %q, want %q", got, wantBodyHash)
-			}
-			if got := compactTagValue(set.amsParams["b"]); got != wantAMS {
-				t.Errorf("AMS differs from the canonically equivalent baseline")
-			}
-			if got := compactTagValue(set.asParams["b"]); got != wantAS {
-				t.Errorf("ARC-Seal differs from the canonically equivalent baseline")
-			}
-		})
-	}
-}
-
-func TestExistingSealHeaders(t *testing.T) {
-	key := testPrivateKey(t)
-
-	// i=0 basic test
-	firstMessage, first, err := sealMessage(t, baseMessage, key, "", 12345)
-	if err != nil {
-		t.Fatalf("i0_base: Seal() failed: %v", err)
-	}
-	t.Run("i0_base", func(t *testing.T) {
-		assertInstance(t, first, 1, ChainValidationNone)
-	})
-
-	// i=1 basic test
-	secondMessage, second, err := sealMessage(t, firstMessage, key, ChainValidationPass, 12346)
-	if err != nil {
-		t.Fatalf("i1_base: Seal() failed: %v", err)
-	}
-	t.Run("i1_base", func(t *testing.T) {
-		assertInstance(t, second, 2, ChainValidationPass)
-	})
-
-	// i=2 basic test
-	_, third, err := sealMessage(t, secondMessage, key, ChainValidationPass, 12347)
-	if err != nil {
-		t.Fatalf("i2_base: Seal() failed: %v", err)
-	}
-	t.Run("i2_base", func(t *testing.T) {
-		assertInstance(t, third, 3, ChainValidationPass)
-	})
-
-	// i=1 basic test with failing arc set
-	failedMessage, failedSecond, err := sealMessage(
-		t,
-		corruptLatestSeal(firstMessage),
-		key,
-		ChainValidationFail,
-		12346,
-	)
-	if err != nil {
-		t.Fatalf("i1_base_fail: Seal() failed: %v", err)
-	}
-	t.Run("i1_base_fail", func(t *testing.T) {
-		assertInstance(t, failedSecond, 2, ChainValidationFail)
-	})
-
-	// i=2 basic test with failing arc set
-	_, failedThird, err := sealMessage(
-		t,
-		corruptLatestSeal(secondMessage),
-		key,
-		ChainValidationFail,
-		12347,
-	)
-	if err != nil {
-		t.Fatalf("i2_base_fail: Seal() failed: %v", err)
-	}
-	t.Run("i2_base_fail", func(t *testing.T) {
-		assertInstance(t, failedThird, 3, ChainValidationFail)
-	})
-
-	// if a chain is failing, dont add another set
-	t.Run("no_additional_sig", func(t *testing.T) {
-		_, _, err := sealMessage(t, failedMessage, key, ChainValidationFail, 12347)
-		if err == nil || !strings.Contains(err.Error(), "latest ARC-Seal reports cv=fail") {
-			t.Fatalf("Seal() error = %v, want terminal cv=fail error", err)
-		}
-	})
-}
-
-func assertInstance(t *testing.T, set *arcSet, wantInstance int, wantCV ChainValidation) {
-	t.Helper()
-	if set.instance != wantInstance {
-		t.Errorf("instance = %d, want %d", set.instance, wantInstance)
-	}
-	if got := ChainValidation(set.asParams["cv"]); got != wantCV {
-		t.Errorf("cv = %q, want %q", got, wantCV)
-	}
-}
-
-func TestAuthenticationResultsMerging(t *testing.T) {
-	key := testPrivateKey(t)
-	_, baseline, err := sealMessage(t, baseMessage, key, "", 12345)
-	if err != nil {
-		t.Fatalf("baseline Seal() failed: %v", err)
-	}
-	messageTail := baseMessage[strings.Index(baseMessage, "MIME-Version:"):]
-	tests := map[string]string{
-		"ar_merged1": "Authentication-Results: lists.example.org; arc=none\r\n" +
-			"Authentication-Results: lists.example.org; spf=pass smtp.mfrom=jqd@d1.example\r\n" +
-			"Authentication-Results: lists.example.org; dkim=pass (1024-bit key) header.i=@d1.example\r\n" +
-			"Authentication-Results: lists.example.org; dmarc=pass\r\n" +
-			"Authentication-Results: nobody.example.org; something=ignored\r\n" +
-			messageTail,
-		"ar_merged2": "Authentication-Results: lists.example.org; arc=none;\r\n" +
-			" spf=pass smtp.mfrom=jqd@d1.example\r\n" +
-			"Authentication-Results: lists.example.org; dkim=pass (1024-bit key) header.i=@d1.example\r\n" +
-			"Authentication-Results: lists.example.org; dmarc=pass\r\n" +
-			"Authentication-Results: nobody.example.org; something=ignored\r\n" +
-			messageTail,
-	}
-
-	for name, message := range tests {
-		t.Run(name, func(t *testing.T) {
-			_, set, err := sealMessage(t, message, key, "", 12345)
-			if err != nil {
-				t.Fatalf("Seal() failed: %v", err)
-			}
-			if set.authservID != "lists.example.org" {
-				t.Errorf("AAR authserv-id = %q, want lists.example.org", set.authservID)
-			}
-			if len(set.authResults) != 4 {
-				t.Errorf("AAR result count = %d, want 4", len(set.authResults))
-			}
-			if strings.Contains(set.aar, "something=ignored") {
-				t.Errorf("AAR contains result from a different authserv-id: %q", set.aar)
-			}
-			if set.aar != baseline.aar {
-				t.Errorf("merged AAR differs from the source baseline\ngot:  %q\nwant: %q", set.aar, baseline.aar)
-			}
-			if got, want := compactTagValue(set.amsParams["b"]), compactTagValue(baseline.amsParams["b"]); got != want {
-				t.Errorf("AMS differs from the source baseline")
-			}
-			if got, want := compactTagValue(set.asParams["b"]), compactTagValue(baseline.asParams["b"]); got != want {
-				t.Errorf("ARC-Seal differs from the source baseline")
-			}
-		})
-	}
 }
 
 func TestAuthenticationResultsWithoutAuthservID(t *testing.T) {

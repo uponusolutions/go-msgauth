@@ -42,7 +42,7 @@ func createAMS(h dkim.Header, bodyHash []byte, headerKeys []string, instance int
 		params["x"] = strconv.FormatInt(options.Expiration.Unix(), 10)
 	}
 
-	sigField := dkim.FormatHeaderParamsWithFirst(arcMessageSignatureHeader, params, "i")
+	sigField := formatSignatureHeader(arcMessageSignatureHeader, params)
 	hasher := options.Hash.New()
 	if err := hashAMSHeaders(hasher, h, headerKeys, options.AMSHeaderCanonicalization, sigField); err != nil {
 		return "", err
@@ -54,7 +54,7 @@ func createAMS(h dkim.Header, bodyHash []byte, headerKeys []string, instance int
 	}
 
 	params["b"] = base64.StdEncoding.EncodeToString(signature)
-	return dkim.FormatHeaderParamsWithFirst(arcMessageSignatureHeader, params, "i"), nil
+	return formatSignatureHeader(arcMessageSignatureHeader, params), nil
 }
 
 // hashAMSHeaders writes the header data covered by an AMS to w. unsignedAMS
