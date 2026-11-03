@@ -9,7 +9,7 @@ A Go library and tools to authenticate e-mails.
 * [`dkim`]: create and verify [DKIM signatures][DKIM]
 * [`authres`]: create and parse [Authentication-Results header fields][Authentication-Results]
 * [`dmarc`]: fetch [DMARC] records
-* [`arc`]: create [Authenticated Received Chains][ARC]
+* [`arc`]: create and verify [Authenticated Received Chains][ARC]
 
 ## Tools
 

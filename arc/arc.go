@@ -1,7 +1,7 @@
 package arc
 
-// ChainValidation is the validation status of the ARC chain received by a
-// sealer.
+// ChainValidation is the Chain Validation Status of an ARC chain, as
+// determined by Verify and recorded by a sealer in the cv= tag.
 type ChainValidation string
 
 const (

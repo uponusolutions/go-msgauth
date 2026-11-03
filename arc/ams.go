@@ -42,29 +42,9 @@ func createAMS(h dkim.Header, bodyHash []byte, headerKeys []string, instance int
 		params["x"] = strconv.FormatInt(options.Expiration.Unix(), 10)
 	}
 
-	hasher := options.Hash.New()
-	// Header selection follows DKIM's bottom-up rule for repeated fields.
-	picker := dkim.NewHeaderPicker(h)
-	for _, name := range headerKeys {
-		field := picker.Pick(name)
-		if field == "" {
-			continue
-		}
-		canonical, err := dkim.CanonicalizeHeader(options.AMSHeaderCanonicalization, field)
-		if err != nil {
-			return "", err
-		}
-		if _, err := io.WriteString(hasher, canonical); err != nil {
-			return "", err
-		}
-	}
-
 	sigField := dkim.FormatHeaderParamsWithFirst(arcMessageSignatureHeader, params, "i")
-	canonical, err := dkim.CanonicalizeHeader(options.AMSHeaderCanonicalization, sigField)
-	if err != nil {
-		return "", err
-	}
-	if _, err := io.WriteString(hasher, strings.TrimRight(canonical, "\r\n")); err != nil {
+	hasher := options.Hash.New()
+	if err := hashAMSHeaders(hasher, h, headerKeys, options.AMSHeaderCanonicalization, sigField); err != nil {
 		return "", err
 	}
 
@@ -75,4 +55,31 @@ func createAMS(h dkim.Header, bodyHash []byte, headerKeys []string, instance int
 
 	params["b"] = base64.StdEncoding.EncodeToString(signature)
 	return dkim.FormatHeaderParamsWithFirst(arcMessageSignatureHeader, params, "i"), nil
+}
+
+// hashAMSHeaders writes the header data covered by an AMS to w. unsignedAMS
+// is the AMS header field itself with an empty b= tag.
+func hashAMSHeaders(w io.Writer, h dkim.Header, headerKeys []string, c dkim.Canonicalization, unsignedAMS string) error {
+	// Header selection follows DKIM's bottom-up rule for repeated fields.
+	picker := dkim.NewHeaderPicker(h)
+	for _, name := range headerKeys {
+		field := picker.Pick(name)
+		if field == "" {
+			continue
+		}
+		canonical, err := dkim.CanonicalizeHeader(c, field)
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, canonical); err != nil {
+			return err
+		}
+	}
+
+	canonical, err := dkim.CanonicalizeHeader(c, unsignedAMS)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, strings.TrimRight(canonical, "\r\n"))
+	return err
 }

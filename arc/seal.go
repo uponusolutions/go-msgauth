@@ -68,15 +68,11 @@ type SealOptions struct {
 	Expiration time.Time
 
 	// ChainValidationStatus is the result of validating the ARC chain received
-	// with the message. Leave it empty for a message without a chain; the
-	// sealer then uses "none". Extending an existing chain requires an explicit
-	// "pass" or "fail" because sealing does not itself validate signatures.
+	// with the message, as reported by Verify. Leave it empty for a message
+	// without a chain; the sealer then uses "none". Extending an existing chain
+	// requires an explicit "pass" or "fail" because sealing does not itself
+	// validate signatures.
 	ChainValidationStatus ChainValidation
-	// DontCareChainValidation selects "none" for a message without an ARC chain
-	// and "pass" when extending an existing chain. It must not be combined with
-	// an explicit ChainValidationStatus. This option will be removed once ARC
-	// validation is supported.
-	DontCareChainValidation bool
 }
 
 // Sealer generates an ARC set.
@@ -125,15 +121,7 @@ func NewSealer(options *SealOptions) (*Sealer, error) {
 			return
 		}
 
-		chainValidationStatus := options.ChainValidationStatus
-		if options.DontCareChainValidation {
-			chainValidationStatus = ChainValidationPass
-			if chain.getLatestSet() == nil {
-				chainValidationStatus = ChainValidationNone
-			}
-		}
-
-		instance, cv, err := nextARCSet(chain, chainValidationStatus)
+		instance, cv, err := nextARCSet(chain, options.ChainValidationStatus)
 		if err != nil {
 			finish(err)
 			return
@@ -339,9 +327,6 @@ func validateSealOptions(input *SealOptions) (*SealOptions, error) {
 	case "", ChainValidationNone, ChainValidationPass, ChainValidationFail:
 	default:
 		return nil, fmt.Errorf("arc: invalid chain validation status %q", options.ChainValidationStatus)
-	}
-	if options.DontCareChainValidation && options.ChainValidationStatus != "" {
-		return nil, fmt.Errorf("arc: chain validation status and dont-care option are mutually exclusive")
 	}
 
 	return &options, nil

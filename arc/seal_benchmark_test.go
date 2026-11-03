@@ -83,8 +83,10 @@ func BenchmarkSealChainLength(b *testing.B) {
 
 	for _, chainLength := range []int{0, 1, 10, 25, MaximumSets - 1} {
 		message := benchmarkMessageWithChain(b, signer, 100<<10, chainLength)
+		options := benchmarkOptions(signer, dkim.CanonicalizationRelaxed)
+		options.ChainValidationStatus = benchmarkChainValidation(chainLength)
 		b.Run(fmt.Sprintf("sets=%d", chainLength), func(b *testing.B) {
-			benchmarkSeal(b, message, benchmarkOptions(signer, dkim.CanonicalizationRelaxed))
+			benchmarkSeal(b, message, options)
 		})
 	}
 }
@@ -152,7 +154,6 @@ func benchmarkOptions(signer crypto.Signer, canonicalization dkim.Canonicalizati
 			"Date",
 			"Message-ID",
 		},
-		DontCareChainValidation: true,
 	}
 }
 
@@ -185,6 +186,7 @@ func benchmarkMessageWithChain(b *testing.B, signer crypto.Signer, bodySize, cha
 	options := benchmarkOptions(signer, dkim.CanonicalizationRelaxed)
 
 	for i := range chainLength {
+		options.ChainValidationStatus = benchmarkChainValidation(i)
 		var output bytes.Buffer
 		if err := Seal(&output, bytes.NewReader(message), options); err != nil {
 			b.Fatalf("build benchmark chain at instance %d: %v", i+1, err)
@@ -192,6 +194,15 @@ func benchmarkMessageWithChain(b *testing.B, signer crypto.Signer, bodySize, cha
 		message = bytes.Clone(output.Bytes())
 	}
 	return message
+}
+
+// benchmarkChainValidation returns the cv a sealer reports for a valid chain
+// of the given length. The benchmarks don't validate the chain themselves.
+func benchmarkChainValidation(chainLength int) ChainValidation {
+	if chainLength == 0 {
+		return ChainValidationNone
+	}
+	return ChainValidationPass
 }
 
 func benchmarkSizeName(size int) string {
