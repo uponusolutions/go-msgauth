@@ -17,14 +17,15 @@ func collectAuthenticationResults(headers dkim.Header, authservID string) ([]aut
 			continue
 		}
 
-		identifier, results, err := authres.ParseWithDefaultAuthservID(value, authservID)
-		if err != nil {
-			return nil, fmt.Errorf("arc: malformed Authentication-Results: %w", err)
-		}
+		identifier, results, err := authres.Parse(value)
 		if !strings.EqualFold(identifier, authservID) {
-			// Authentication-Results from another ADMD are not local evidence
+			// Authentication-Results from another ADMD, or without an
+			// authserv-id (RFC 8601, Section 2.2), are not local evidence
 			// and therefore must not be copied into the new AAR.
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("arc: malformed Authentication-Results: %w", err)
 		}
 		combined = append(combined, results...)
 	}
