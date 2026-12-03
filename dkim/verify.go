@@ -2,13 +2,10 @@ package dkim
 
 import (
 	"bufio"
-	"crypto"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
-	"io/ioutil"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,8 +23,8 @@ func (err permFailError) Error() string {
 // failure. A permanent failure is for instance a missing required field or a
 // malformed header.
 func IsPermFail(err error) bool {
-	_, ok := err.(permFailError)
-	return ok
+	var permFail permFailError
+	return errors.As(err, &permFail)
 }
 
 type tempFailError string
@@ -39,8 +36,8 @@ func (err tempFailError) Error() string {
 // IsTempFail returns true if the error returned by Verify is a temporary
 // failure.
 func IsTempFail(err error) bool {
-	_, ok := err.(tempFailError)
-	return ok
+	var tempFail tempFailError
+	return errors.As(err, &tempFail)
 }
 
 type failError string
@@ -114,7 +111,7 @@ func Verify(r io.Reader) ([]*Verification, error) {
 func VerifyWithOptions(r io.Reader, options *VerifyOptions) ([]*Verification, error) {
 	// Read header
 	bufr := bufio.NewReader(r)
-	h, err := readHeader(bufr)
+	h, err := ReadHeader(bufr)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +119,7 @@ func VerifyWithOptions(r io.Reader, options *VerifyOptions) ([]*Verification, er
 	// Scan header fields for signatures
 	var signatures []*signature
 	for i, kv := range h {
-		k, v := parseHeaderField(kv)
+		k, v := ParseHeaderField(kv)
 		if strings.EqualFold(k, headerFieldName) {
 			signatures = append(signatures, &signature{i, v})
 		}
@@ -156,7 +153,7 @@ func VerifyWithOptions(r io.Reader, options *VerifyOptions) ([]*Verification, er
 	return verifs, nil
 }
 
-func parallelVerify(r io.Reader, h header, signatures []*signature, options *VerifyOptions) ([]*Verification, error) {
+func parallelVerify(r io.Reader, h Header, signatures []*signature, options *VerifyOptions) ([]*Verification, error) {
 	pipeWriters := make([]*io.PipeWriter, len(signatures))
 	// We can't pass pipeWriter to io.MultiWriter directly,
 	// we need a slice of io.Writer, but we also need *io.PipeWriter
@@ -179,7 +176,7 @@ func parallelVerify(r io.Reader, h header, signatures []*signature, options *Ver
 
 			// Make sure we consume the whole reader, otherwise io.Copy on
 			// other side can block forever.
-			io.Copy(ioutil.Discard, pr)
+			io.Copy(io.Discard, pr)
 
 			v.Err = err
 			chans[i] <- v
@@ -209,10 +206,10 @@ func parallelVerify(r io.Reader, h header, signatures []*signature, options *Ver
 	return verifications, nil
 }
 
-func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOptions) (*Verification, error) {
+func verify(h Header, r io.Reader, sigField, sigValue string, options *VerifyOptions) (*Verification, error) {
 	verif := new(Verification)
 
-	params, err := parseHeaderParams(sigValue)
+	params, err := ParseHeaderParams(sigValue)
 	if err != nil {
 		return verif, permFailError("malformed signature tags: " + err.Error())
 	}
@@ -231,14 +228,16 @@ func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 
 	if i, ok := params["i"]; ok {
 		verif.Identifier = stripWhitespace(i)
-		if !strings.HasSuffix(verif.Identifier, "@"+verif.Domain) && !strings.HasSuffix(verif.Identifier, "."+verif.Domain) {
+		ident := strings.ToLower(verif.Identifier)
+		domain := strings.ToLower(verif.Domain)
+		if !strings.HasSuffix(ident, "@"+domain) && !strings.HasSuffix(ident, "."+domain) {
 			return verif, permFailError("domain mismatch")
 		}
 	} else {
 		verif.Identifier = "@" + verif.Domain
 	}
 
-	headerKeys := parseTagList(params["h"])
+	headerKeys := ParseTagList(params["h"])
 	ok := false
 	for _, k := range headerKeys {
 		if strings.EqualFold(k, "from") {
@@ -271,81 +270,17 @@ func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 
 	// Query public key
 	// TODO: compute hash in parallel
-	methods := []string{string(QueryMethodDNSTXT)}
-	if methodsStr, ok := params["q"]; ok {
-		methods = parseTagList(methodsStr)
-	}
-	var res *queryResult
-	for _, method := range methods {
-		if query, ok := queryMethods[QueryMethod(method)]; ok {
-			if options != nil {
-				res, err = query(verif.Domain, stripWhitespace(params["s"]), options.LookupTXT)
-			} else {
-				res, err = query(verif.Domain, stripWhitespace(params["s"]), nil)
-			}
-			break
-		}
-	}
+	key, err := QuerySignatureKey(params, options)
 	if err != nil {
 		return verif, err
-	} else if res == nil {
-		return verif, permFailError("unsupported public key query method")
 	}
-
-	// Parse algos
-	keyAlgo, hashAlgo, ok := strings.Cut(stripWhitespace(params["a"]), "-")
-	if !ok {
-		return verif, permFailError("malformed algorithm name")
-	}
-
-	// Check hash algo
-	if res.HashAlgos != nil {
-		ok := false
-		for _, algo := range res.HashAlgos {
-			if algo == hashAlgo {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return verif, permFailError("inappropriate hash algorithm")
-		}
-	}
-	var hash crypto.Hash
-	switch hashAlgo {
-	case "sha1":
-		// RFC 8301 section 3.1: rsa-sha1 MUST NOT be used for signing or
-		// verifying.
-		return verif, permFailError(fmt.Sprintf("hash algorithm too weak: %v", hashAlgo))
-	case "sha256":
-		hash = crypto.SHA256
-	default:
-		return verif, permFailError("unsupported hash algorithm")
-	}
-
-	// Check key algo
-	if res.KeyAlgo != keyAlgo {
-		return verif, permFailError("inappropriate key algorithm")
-	}
-
-	if res.Services != nil {
-		ok := false
-		for _, s := range res.Services {
-			if s == "email" {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return verif, permFailError("inappropriate service")
-		}
-	}
+	hash := key.Hash()
 
 	headerCan, bodyCan := parseCanonicalization(params["c"])
-	if _, ok := canonicalizers[headerCan]; !ok {
+	if _, ok := Canonicalizers[headerCan]; !ok {
 		return verif, permFailError("unsupported header canonicalization algorithm")
 	}
-	if _, ok := canonicalizers[bodyCan]; !ok {
+	if _, ok := Canonicalizers[bodyCan]; !ok {
 		return verif, permFailError("unsupported body canonicalization algorithm")
 	}
 
@@ -368,7 +303,7 @@ func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 
 	// Check body hash
 	hasher := hash.New()
-	wc := canonicalizers[bodyCan].CanonicalizeBody(hasher)
+	wc := Canonicalizers[bodyCan].CanonicalizeBody(hasher)
 	if _, err := io.Copy(wc, r); err != nil {
 		return verif, err
 	}
@@ -381,7 +316,7 @@ func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 
 	// Compute data hash
 	hasher.Reset()
-	picker := newHeaderPicker(h)
+	picker := NewHeaderPicker(h)
 	for _, key := range headerKeys {
 		kv := picker.Pick(key)
 		if kv == "" {
@@ -391,13 +326,13 @@ func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 			continue
 		}
 
-		kv = canonicalizers[headerCan].CanonicalizeHeader(kv)
+		kv = Canonicalizers[headerCan].CanonicalizeHeader(kv)
 		if _, err := hasher.Write([]byte(kv)); err != nil {
 			return verif, err
 		}
 	}
-	canSigField := removeSignature(sigField)
-	canSigField = canonicalizers[headerCan].CanonicalizeHeader(canSigField)
+	canSigField := RemoveSignature(sigField)
+	canSigField = Canonicalizers[headerCan].CanonicalizeHeader(canSigField)
 	canSigField = strings.TrimRight(canSigField, "\r\n")
 	if _, err := hasher.Write([]byte(canSigField)); err != nil {
 		return verif, err
@@ -405,14 +340,16 @@ func verify(h header, r io.Reader, sigField, sigValue string, options *VerifyOpt
 	hashed := hasher.Sum(nil)
 
 	// Check signature
-	if err := res.Verifier.Verify(hash, hashed, sig); err != nil {
-		return verif, failError("signature did not verify: " + err.Error())
+	if err := key.Verify(hashed, sig); err != nil {
+		return verif, err
 	}
 
 	return verif, nil
 }
 
-func parseTagList(s string) []string {
+// ParseTagList parses a colon-separated tag value, such as the h= tag of a
+// signature. Whitespace around the elements is ignored.
+func ParseTagList(s string) []string {
 	tags := strings.Split(s, ":")
 	for i, t := range tags {
 		tags[i] = stripWhitespace(t)
@@ -457,6 +394,9 @@ func stripWhitespace(s string) string {
 
 var sigRegex = regexp.MustCompile(`(b\s*=)[^;]+`)
 
-func removeSignature(s string) string {
+// RemoveSignature removes the value of the b tag from a DKIM-derived
+// signature header field while preserving the tag itself. Protocols such as
+// ARC use this when calculating the digest covered by a signature.
+func RemoveSignature(s string) string {
 	return sigRegex.ReplaceAllString(s, "$1")
 }
