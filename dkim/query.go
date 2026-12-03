@@ -97,6 +97,11 @@ func queryDNSTXT(domain, selector string, txtLookup txtLookupFunc) (*queryResult
 	}
 }
 
+// maxRSAKeyBits caps RSA moduli from DKIM key records. RFC 8301 section 3.2
+// requires verifying 1024-4096 bit keys and allows larger ones; 8192 bounds
+// verification cost while covering practical use.
+const maxRSAKeyBits = 8192
+
 func parsePublicKey(s string) (*queryResult, error) {
 	params, err := ParseHeaderParams(s)
 	if err != nil {
@@ -140,8 +145,14 @@ func parsePublicKey(s string) (*queryResult, error) {
 		}
 		// RFC 8301 section 3.2: verifiers MUST NOT consider signatures using
 		// RSA keys of less than 1024 bits as valid signatures.
-		if rsaPub.Size()*8 < 1024 {
-			return nil, permFailError(fmt.Sprintf("key is too short: want 1024 bits, has %v bits", rsaPub.Size()*8))
+		if rsaPub.N.BitLen() < 1024 {
+			return nil, permFailError(fmt.Sprintf("key is too short: want 1024 bits, has %v bits", rsaPub.N.BitLen()))
+		}
+		// Bound verification cost: Go caps the public exponent at 32 bits but
+		// not the modulus. A DNS TXT record over TCP can carry a very large
+		// key; reject anything above maxRSAKeyBits as permfail.
+		if rsaPub.N.BitLen() > maxRSAKeyBits {
+			return nil, permFailError(fmt.Sprintf("key is too long: want at most %v bits, has %v bits", maxRSAKeyBits, rsaPub.N.BitLen()))
 		}
 		res.Verifier = rsaVerifier{rsaPub}
 		res.KeyAlgo = "rsa"

@@ -16,10 +16,17 @@ const crlf = "\r\n"
 
 type Header []string
 
-func ReadHeader(r *bufio.Reader) (Header, error) {
+func ReadHeader(r *bufio.Reader) (h Header, err error) {
 	tr := textproto.NewReader(r)
 
-	var h Header
+	var field strings.Builder
+	flush := func() {
+		if field.Len() > 0 {
+			h = append(h, field.String())
+			field.Reset()
+		}
+	}
+	defer flush()
 	for {
 		l, err := tr.ReadLine()
 		if err != nil {
@@ -28,12 +35,13 @@ func ReadHeader(r *bufio.Reader) (Header, error) {
 
 		if len(l) == 0 {
 			break
-		} else if len(h) > 0 && (l[0] == ' ' || l[0] == '\t') {
-			// This is a continuation line
-			h[len(h)-1] += l + crlf
-		} else {
-			h = append(h, l+crlf)
 		}
+		if l[0] != ' ' && l[0] != '\t' {
+			// Not a continuation line: start a new field
+			flush()
+		}
+		field.WriteString(l)
+		field.WriteString(crlf)
 	}
 
 	return h, nil
