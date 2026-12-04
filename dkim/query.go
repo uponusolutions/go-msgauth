@@ -103,7 +103,7 @@ func queryDNSTXT(domain, selector string, txtLookup txtLookupFunc) (*queryResult
 const maxRSAKeyBits = 8192
 
 func parsePublicKey(s string) (*queryResult, error) {
-	params, err := parseHeaderParams(s)
+	params, err := ParseHeaderParams(s)
 	if err != nil {
 		return nil, permFailError("key record error: " + err.Error())
 	}
@@ -168,13 +168,13 @@ func parsePublicKey(s string) (*queryResult, error) {
 	}
 
 	if hashesStr, ok := params["h"]; ok {
-		res.HashAlgos = parseTagList(hashesStr)
+		res.HashAlgos = ParseTagList(hashesStr)
 	}
 	if notes, ok := params["n"]; ok {
 		res.Notes = notes
 	}
 	if servicesStr, ok := params["s"]; ok {
-		services := parseTagList(servicesStr)
+		services := ParseTagList(servicesStr)
 
 		hasWildcard := false
 		for _, s := range services {
@@ -188,8 +188,109 @@ func parsePublicKey(s string) (*queryResult, error) {
 		}
 	}
 	if flagsStr, ok := params["t"]; ok {
-		res.Flags = parseTagList(flagsStr)
+		res.Flags = ParseTagList(flagsStr)
 	}
 
 	return res, nil
+}
+
+// SignatureKey is a public key retrieved for a signature, together with the
+// hash algorithm selected by the signature's a= tag.
+type SignatureKey struct {
+	verifier verifier
+	hash     crypto.Hash
+}
+
+// QuerySignatureKey retrieves the public key for a signature with the tags
+// params, using its a=, d=, s= and q= tags. It checks that the key may be used
+// with the signature algorithm.
+//
+// This helper is exported so protocols derived from DKIM, such as ARC, can
+// apply exactly the same key policy as DKIM verification.
+func QuerySignatureKey(params map[string]string, options *VerifyOptions) (*SignatureKey, error) {
+	methods := []string{string(QueryMethodDNSTXT)}
+	if methodsStr, ok := params["q"]; ok {
+		methods = ParseTagList(methodsStr)
+	}
+	var lookupTXT txtLookupFunc
+	if options != nil {
+		lookupTXT = options.LookupTXT
+	}
+	var res *queryResult
+	var err error
+	for _, method := range methods {
+		if query, ok := queryMethods[QueryMethod(method)]; ok {
+			res, err = query(stripWhitespace(params["d"]), stripWhitespace(params["s"]), lookupTXT)
+			break
+		}
+	}
+	if err != nil {
+		return nil, err
+	} else if res == nil {
+		return nil, permFailError("unsupported public key query method")
+	}
+
+	// Parse algos
+	keyAlgo, hashAlgo, ok := strings.Cut(stripWhitespace(params["a"]), "-")
+	if !ok {
+		return nil, permFailError("malformed algorithm name")
+	}
+
+	// Check hash algo
+	if res.HashAlgos != nil {
+		ok := false
+		for _, algo := range res.HashAlgos {
+			if algo == hashAlgo {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return nil, permFailError("inappropriate hash algorithm")
+		}
+	}
+	var hash crypto.Hash
+	switch hashAlgo {
+	case "sha1":
+		// RFC 8301 section 3.1: rsa-sha1 MUST NOT be used for signing or
+		// verifying.
+		return nil, permFailError(fmt.Sprintf("hash algorithm too weak: %v", hashAlgo))
+	case "sha256":
+		hash = crypto.SHA256
+	default:
+		return nil, permFailError("unsupported hash algorithm")
+	}
+
+	// Check key algo
+	if res.KeyAlgo != keyAlgo {
+		return nil, permFailError("inappropriate key algorithm")
+	}
+
+	if res.Services != nil {
+		ok := false
+		for _, s := range res.Services {
+			if s == "email" {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return nil, permFailError("inappropriate service")
+		}
+	}
+
+	return &SignatureKey{verifier: res.Verifier, hash: hash}, nil
+}
+
+// Hash returns the hash algorithm used to compute the signed digest.
+func (k *SignatureKey) Hash() crypto.Hash {
+	return k.hash
+}
+
+// Verify checks that sig is a valid signature of the digest hashed.
+func (k *SignatureKey) Verify(hashed, sig []byte) error {
+	if err := k.verifier.Verify(k.hash, hashed, sig); err != nil {
+		return failError("signature did not verify: " + err.Error())
+	}
+	return nil
 }

@@ -172,7 +172,7 @@ func NewSigner(options *SignOptions) (*Signer, error) {
 
 		// Read header
 		br := bufio.NewReader(pr)
-		h, err := readHeader(br)
+		h, err := ReadHeader(br)
 		if err != nil {
 			closeReadWithError(err)
 			return
@@ -208,11 +208,11 @@ func NewSigner(options *SignOptions) (*Signer, error) {
 			headerKeys = options.HeaderKeys
 		} else {
 			for _, kv := range h {
-				k, _ := parseHeaderField(kv)
+				k, _ := ParseHeaderField(kv)
 				headerKeys = append(headerKeys, k)
 			}
 		}
-		params["h"] = formatTagList(headerKeys)
+		params["h"] = FormatTagList(headerKeys)
 
 		if options.Identifier != "" {
 			params["i"] = options.Identifier
@@ -223,7 +223,7 @@ func NewSigner(options *SignOptions) (*Signer, error) {
 			for i, method := range options.QueryMethods {
 				methods[i] = string(method)
 			}
-			params["q"] = formatTagList(methods)
+			params["q"] = FormatTagList(methods)
 		}
 
 		if !options.Expiration.IsZero() {
@@ -337,7 +337,9 @@ func formatSignature(params map[string]string) string {
 	return sig
 }
 
-func formatTagList(l []string) string {
+// FormatTagList formats a colon-separated tag value, such as the h= tag of a
+// signature.
+func FormatTagList(l []string) string {
 	return strings.Join(l, ":")
 }
 

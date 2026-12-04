@@ -8,15 +8,15 @@ import (
 )
 
 var headerTests = []struct {
-	h header
+	h Header
 	s string
 }{
 	{
-		h: header{"From: <mistuha@kiminonawa.moe>\r\n"},
+		h: Header{"From: <mistuha@kiminonawa.moe>\r\n"},
 		s: "From: <mistuha@kiminonawa.moe>\r\n\r\n",
 	},
 	{
-		h: header{
+		h: Header{
 			"From: <mistuha@kiminonawa.moe>\r\n",
 			"Subject: Your Name\r\n",
 		},
@@ -29,7 +29,7 @@ var headerTests = []struct {
 func TestReadHeader(t *testing.T) {
 	for _, test := range headerTests {
 		r := strings.NewReader(test.s)
-		h, err := readHeader(bufio.NewReader(r))
+		h, err := ReadHeader(bufio.NewReader(r))
 		if err != nil {
 			t.Fatalf("Expected no error while reading error, got: %v", err)
 		}
@@ -42,7 +42,7 @@ func TestReadHeader(t *testing.T) {
 
 func TestReadHeader_incomplete(t *testing.T) {
 	r := strings.NewReader("From: <mistuha@kiminonawa.moe>\r\nTo")
-	_, err := readHeader(bufio.NewReader(r))
+	_, err := ReadHeader(bufio.NewReader(r))
 	if err == nil {
 		t.Error("Expected an error while reading incomplete header")
 	}
@@ -60,6 +60,19 @@ func TestFormatHeaderParams(t *testing.T) {
 	s := formatHeaderParams("DKIM-Signature", params)
 	if s != expected {
 		t.Errorf("Expected formatted params to be %q, but got %q", expected, s)
+	}
+}
+
+func TestFormatHeaderParamsWithFirst(t *testing.T) {
+	params := map[string]string{
+		"a": "rsa-sha256",
+		"d": "example.org",
+		"i": "1",
+	}
+
+	expected := "ARC-Seal: i=1; a=rsa-sha256; d=example.org;"
+	if s := FormatHeaderParamsWithFirst("ARC-Seal", params, "i"); s != expected {
+		t.Errorf("FormatHeaderParamsWithFirst() = %q, want %q", s, expected)
 	}
 }
 
@@ -98,7 +111,7 @@ func TestSignedHeaderFolding(t *testing.T) {
 }
 
 func TestParseHeaderParams_malformed(t *testing.T) {
-	_, err := parseHeaderParams("abc; def")
+	_, err := ParseHeaderParams("abc; def")
 	if err == nil {
 		t.Error("Expected an error when parsing malformed header params")
 	}
@@ -107,7 +120,7 @@ func TestParseHeaderParams_malformed(t *testing.T) {
 func TestHeaderPicker_Pick(t *testing.T) {
 	t.Run("simple", func(t *testing.T) {
 		predefinedHeaders := []string{"From", "to"}
-		headers := header{
+		headers := Header{
 			"from: fst",
 			"To: snd",
 		}
@@ -121,7 +134,7 @@ func TestHeaderPicker_Pick(t *testing.T) {
 	t.Run("a few same headers", func(t *testing.T) {
 		predefinedHeaders := []string{"to", "to", "to"}
 		// same headers must returns from Bottom to Top
-		headers := header{
+		headers := Header{
 			"To: trd",
 			"To: snd",
 			"To: fst",
@@ -135,7 +148,7 @@ func TestHeaderPicker_Pick(t *testing.T) {
 		}
 	})
 	t.Run("non-canonical header fields", func(t *testing.T) {
-		headers := header{
+		headers := Header{
 			"Message-ID: asdf",
 		}
 		picker := newHeaderPicker(headers)
